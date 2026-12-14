@@ -545,7 +545,7 @@ _ATT_FRAME_ALIGN = 16
 _minus_ones = functools.partial(torch.full, fill_value=-1)
 
 
-def _capture_query_width(mel_width: int, bucket: int | tuple[int, ...]) -> int:
+def _capture_query_width(mel_width: int, bucket: int | tuple[int, ...], tail_width: int = 0) -> int:
     """Snap the query axis onto the Whole-Euler capture grid.
 
     ``_cfm_pad_frames`` already aligns onto ``bucket_frames=16``, which is why
@@ -565,6 +565,8 @@ def _capture_query_width(mel_width: int, bucket: int | tuple[int, ...]) -> int:
         return int(mel_width)
     if mel_width <= bucket:
         return int(bucket)
+    if mel_width <= tail_width:
+        return tail_width
     return _align_up(int(mel_width), int(bucket))
 
 
@@ -1540,6 +1542,7 @@ class WholeEulerCFMGraphWrapper:
         else:
             self.query_bucket_frames = int(query_bucket_frames or 0)
             self.query_widths = (self.query_bucket_frames,) if self.query_bucket_frames > 1 else ()
+        self._tail_query_width = 0
         self.offset_bucket_frames = int(offset_bucket_frames)
         self.micro_batch_size = 4 if micro_batch_size is None else int(micro_batch_size)
         # ``max_serial_batch`` only caps the default ``max_graph_batch``.
@@ -2479,6 +2482,7 @@ class WholeEulerCFMGraphWrapper:
         channels: int,
         spk_dim: int,
         max_graph_bytes: int = 1 << 30,
+        setup_batch_limit: int = 1,
         keep: tuple[int, int] | None = None,
         tail_frames: int = 0,
     ) -> int:
@@ -2493,14 +2497,26 @@ class WholeEulerCFMGraphWrapper:
         if not widths:
             return 0
         keys = [(b, w, o) for b in sorted(self._graph_batches(), reverse=True) for w in widths for o in grid]
-        # Final chunks include lookahead (50 + 6 -> 100). Warm their
-        # existing replay buckets before serving, after the steady graphs
-        # so a tight cache budget still prioritizes the common shapes.
         if tail_frames > 0:
-            tail_widths = sorted({_capture_query_width(w + tail_frames, widths) for w in widths} - set(widths))
+            if (
+                self.device.type == "cuda"
+                and torch.version.hip is None
+                and len(widths) == 1
+                and tail_frames < widths[0]
+            ):
+                self._tail_query_width = widths[0] + tail_frames
+            tail_widths = sorted(
+                {_capture_query_width(w + tail_frames, widths, self._tail_query_width) for w in widths} - set(widths)
+            )
             keys.extend(
                 (b, w, o) for b in sorted(self._graph_batches(), reverse=True) for w in tail_widths for o in grid
             )
+        if setup_batch_limit > 1 and keep is not None:
+            prompt_width = _capture_query_width(keep[0], widths, self._tail_query_width)
+            for batch in self._graph_batches():
+                key = (batch, prompt_width, 0)
+                if 1 < batch <= setup_batch_limit and key not in keys:
+                    keys.append(key)
         room = self.max_graphs - (len(self._cache) + len(self._slot_graphs))
         if len(keys) > room:
             logger.warning(
@@ -2631,7 +2647,7 @@ class WholeEulerCFMGraphWrapper:
         if att_keep is not None:
             self._att_capacity = max(self._att_capacity, sum(att_keep))
 
-        query_cap = _capture_query_width(mel_width, self.query_widths)
+        query_cap = _capture_query_width(mel_width, self.query_widths, self._tail_query_width)
         x_cap, mu_cap, cond_cap = _pad_query_for_capture(x, mu_cfg, cond_cfg, query_cap)
         row_lengths = [mel_width] * batch_size if valid_lengths is None else [int(n) for n in valid_lengths]
         lengths: torch.Tensor | int | None = None
@@ -2696,7 +2712,7 @@ class WholeEulerCFMGraphWrapper:
             start = 0
             for index, (_, rows) in enumerate(groups):
                 stop = start + rows
-                cap = _capture_query_width(max(row_lengths[start:stop]), self.query_widths)
+                cap = _capture_query_width(max(row_lengths[start:stop]), self.query_widths, self._tail_query_width)
                 if 0 < cap < query_cap:
                     group_caps[index] = cap
                     row_caps[start:stop] = [cap] * rows

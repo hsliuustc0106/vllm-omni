@@ -449,6 +449,11 @@ class MiniCPMO45Code2Wav(nn.Module):
         # The holder's prompt features, to check its setup is still cached.
         self._prefetch_setup_features: PromptFeatures | None = None
         self._connector_config = {
+            "token2wav_capture_reference_frontend": read_bool_flag(
+                extra, "token2wav_capture_reference_frontend", False
+            ),
+            "flow_reference_max_codec_frames": int(extra.get("flow_reference_max_codec_frames", 0)),
+            "flow_cuda_relative_sdpa": read_bool_flag(extra, "flow_cuda_relative_sdpa", False),
             "codec_chunk_frames": int(extra.get("codec_chunk_frames", 25)),
             "initial_codec_chunk_frames": int(extra.get("initial_codec_chunk_frames", 0)),
             "codec_left_context_frames": int(extra.get("codec_left_context_frames", 3)),
@@ -458,6 +463,8 @@ class MiniCPMO45Code2Wav(nn.Module):
             "hift_graph_continuation_frames": list(extra.get("hift_graph_continuation_frames") or ()),
             "hift_graph_exact_batch_sizes": list(extra.get("hift_graph_exact_batch_sizes") or (1,)),
         }
+        if "flow_cache_suffix_frames" in extra:
+            self._connector_config["flow_cache_suffix_frames"] = extra["flow_cache_suffix_frames"]
         if self._connector_config["codec_chunk_frames"] <= 0 or self._connector_config["codec_left_context_frames"] < 0:
             raise ValueError(f"Invalid MiniCPM-o connector chunk configuration: {self._connector_config}")
         max_num_seqs = getattr(getattr(vllm_config, "scheduler_config", None), "max_num_seqs", None)
@@ -558,6 +565,7 @@ class MiniCPMO45Code2Wav(nn.Module):
         self._min_batch_size = int(extra.get("code2wav_min_batch_size", 1))
         if self._min_batch_size < 1:
             raise ValueError("MiniCPM-o Code2Wav code2wav_min_batch_size must be >= 1")
+        self._warm_reference_tokenizer = read_bool_flag(extra, "token2wav_precapture_reference_tokenizer", False)
         self._ref_setup_batch_size = int(extra.get("ref_setup_batch_size", 1))
         if self._ref_setup_batch_size < 1:
             raise ValueError("ref_setup_batch_size must be positive")
@@ -2052,6 +2060,11 @@ class MiniCPMO45Code2Wav(nn.Module):
                 self._setup_cache_size,
                 os.getenv("VLLM_OMNI_REPLICA_ID", "0"),
             )
+        if current_omni_platform.is_cuda() and read_bool_flag(extra, "hift_cuda_fp16_convolutions", False):
+            token2wav.hift.enable_cuda_fp16_convolutions(
+                channels_last_resblocks=read_bool_flag(extra, "hift_cuda_channels_last_resblocks", False)
+            )
+            logger.info("MiniCPM-o HiFT CUDA convolutions use FP16 with FP32 excitation and spectral synthesis")
         self.backend = BatchedToken2Wav(
             token2wav,
             trt_stepper=trt_stepper,
@@ -2241,6 +2254,15 @@ class MiniCPMO45Code2Wav(nn.Module):
         except Exception:
             logger.warning("MiniCPM-o Code2Wav: default prompt failed; graphs capture lazily", exc_info=True)
             return
-        if precapture("Whole-Euler", partial(backend.precapture_whole_euler, features)):
+        warm_cfm = partial(backend.precapture_whole_euler, features, setup_batch_limit=self._ref_setup_batch_size)
+        if precapture("Whole-Euler", warm_cfm):
             precapture("flow encoder", partial(backend.precapture_flow_encoder, features))
-        precapture("chunk encoder", partial(backend.precapture_chunk_encoder, features))
+        precapture(
+            "chunk encoder",
+            partial(backend.precapture_chunk_encoder, features, setup_batch_limit=self._ref_setup_batch_size),
+        )
+        if getattr(self, "_warm_reference_tokenizer", False):
+            backend.warm_reference_tokenizer(
+                samples=max(1, int(self._ref_max_seconds * _REF_TARGET_SAMPLE_RATE)),
+                max_rows=self._ref_setup_batch_size,
+            )
