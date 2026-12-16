@@ -67,6 +67,7 @@ EXCLUDED_MODELS = [
     # Loads a single upstream model.safetensors + T5Gemma, no diffusers tiny
     # config; covered by the gated-checkpoint offline/online E2E tests.
     "StableAudio3Pipeline",
+    "LongCatAudioDiT",
     "WanImageToVideoPipeline",
     "WanS2VPipeline",
     "WanT2VDMD2Pipeline",
