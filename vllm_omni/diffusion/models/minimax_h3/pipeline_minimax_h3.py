@@ -69,6 +69,7 @@ from vllm_omni.diffusion.offloader.config import (
     DIT_COMPONENT,
     TEXT_ENCODER_COMPONENT,
     OffloadStrategy,
+    offload_enabled,
     offload_streams_blocks,
     resolve_offload,
     resolve_offload_strategy,
@@ -3758,11 +3759,14 @@ class MiniMaxH3Pipeline(
         header = [(media.to_metadata(), [value.dtype for value in tensors])] if media is not None else [None]
         dist.broadcast_object_list(header, src=0, group=group)
         metadata, dtypes = header[0]
+        on_device = range(metadata["image_count"], metadata["image_count"] + metadata["video_count"])
+        if offload_enabled(self.od_config):
+            on_device = range(0)
         received = []
         for index, dtype in enumerate(dtypes):
             value = _broadcast_tensor(tensors[index] if rank == 0 else None, dtype=dtype, device=self.device)
             if rank != 0:
-                received.append(value.cpu())
+                received.append(value if index in on_device and dtype == torch.uint8 else value.cpu())
             del value
         if rank == 0:
             assert media is not None
