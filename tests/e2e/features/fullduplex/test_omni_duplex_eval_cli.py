@@ -1200,6 +1200,8 @@ async def test_generate_server_vad_sends_image_items_and_waits_for_server_turns(
 
     # A large append can contain both an endpoint and a new onset. The first
     # endpoint must reach ServerTurnDetector before the next speech starts.
+    assert result.session_metrics["real_time_factor_coverage"]["one_packet"] == 2
+    assert all(row["real_time_factor"] is None for row in result.request_metrics)
     assert len(commits) == 2, commits
     assert len(speech_starts) == 2, speech_starts
     assert commits == [(speech_frames + 16) * 32, (speech_frames + silence_frames + 21 + 16) * 32]
@@ -1586,6 +1588,29 @@ def test_cli_generate_partial_resume_merges_metrics(tmp_path: Path, monkeypatch:
     assert duplex_metrics["duplex_stream_ttft_ms"]["mean"] == 50.0
     assert duplex_metrics["duplex_stream_ttfp_ms"]["mean"] == 50.0
     assert duplex_metrics["duplex_stream_rtf"]["mean"] == 1.0
+
+
+def test_overwrite_silent_sample_drops_previous_replies(tmp_path: Path):
+    first = {"split": "PR_correction", "sample_id": "first"}
+    kept = {"split": "PR_correction", "sample_id": "kept"}
+    cli._write_duplex_metrics(
+        tmp_path,
+        [
+            GenerateSampleResult(
+                output=tmp_path / f"{sample['sample_id']}.json",
+                request_metrics=[{**sample, "real_time_factor": factor}],
+                session_metrics={**sample, "real_time_factor_coverage": {"measured": 1}},
+            )
+            for sample, factor in ((first, 3.0), (kept, 0.5))
+        ],
+    )
+    silent = GenerateSampleResult(
+        output=tmp_path / "first.json", session_metrics={**first, "real_time_factor_coverage": {"measured": 0}}
+    )
+    path = cli._write_duplex_metrics(tmp_path, [silent])
+    report = json.loads(path.read_text())
+    assert report["real_time_factor_coverage"]["measured"] == report["real_time_factor"]["count"] == 1
+    assert report["real_time_factor"]["p90"] == 0.5
 
 
 def test_collect_duplex_session_metrics_matches_omniinteract_window():

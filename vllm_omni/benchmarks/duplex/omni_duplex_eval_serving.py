@@ -205,6 +205,28 @@ def _evaluate_published_samples(
     return summary
 
 
+def update_delivery_rtf_coverage(
+    report: dict[str, object], samples: list[SampleRequest], outputs: list[RequestFuncOutput]
+) -> None:
+    """Include measured sessions that timed out before producing any metrics."""
+    coverage = report.get("real_time_factor_coverage")
+    if not isinstance(coverage, dict):
+        from vllm_omni.benchmarks.duplex_session_inputs import TURN_DETECTION_SERVER_VAD
+
+        if not any(
+            isinstance(sample, OmniDuplexEvalSampleRequest) and sample.turn_detection == TURN_DETECTION_SERVER_VAD
+            for sample in samples
+        ):
+            return
+        coverage = dict.fromkeys(
+            ("replies", "zero_pcm", "one_packet", "measured", "excluded_failed_session", "interrupted", "unfinished"), 0
+        )
+        report["real_time_factor_coverage"] = coverage
+        report["real_time_factor"] = {"count": 0, "p50": None, "p90": None, "p99": None, "max": None}
+    coverage["sessions_attempted"] = len(outputs)
+    coverage["sessions_successful"] = sum(output.success for output in outputs)
+
+
 def finalize_duplex_eval(samples: list[SampleRequest], outputs: list[RequestFuncOutput]) -> dict[str, object] | None:
     """Publish and optionally score measured sessions, off the timed event-loop path."""
     rows = [
@@ -236,6 +258,15 @@ def finalize_duplex_eval(samples: list[SampleRequest], outputs: list[RequestFunc
             )
             continue
         if not output.success:
+            # Keep coverage without publishing failed replies or their timings.
+            if "real_time_factor_coverage" in result.session_metrics:
+                session_metrics.append(
+                    {
+                        key: result.session_metrics[key]
+                        for key in ("split", "sample_id", "real_time_factor_coverage")
+                        if key in result.session_metrics
+                    }
+                )
             try:
                 write_failed_sample_diagnostics(result)
                 failed_diagnostics += 1
@@ -257,6 +288,7 @@ def finalize_duplex_eval(samples: list[SampleRequest], outputs: list[RequestFunc
             logger.exception(message)
     root = rows[0][0].response_root
     report = build_duplex_metrics_report(request_metrics=request_metrics, session_metrics=session_metrics)
+    update_delivery_rtf_coverage(report, samples, outputs)
     try:
         (root / "duplex_metrics.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     except OSError as exc:
