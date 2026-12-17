@@ -8,7 +8,8 @@ import json
 import logging
 import os
 from collections import OrderedDict
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import numpy as np
@@ -29,10 +30,12 @@ from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_qwenimage21 imp
     DistributedAutoencoderKLQwenImage21,
 )
 from vllm_omni.diffusion.distributed.text_encoder_tp import maybe_shard_text_encoder
+from vllm_omni.diffusion.distributed.ulysses_transport import AUTO, NCCL
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.forward_context import (
     get_forward_context,
     is_forward_context_available,
+    override_forward_context,
     set_forward_context_denoise_step_idx,
 )
 from vllm_omni.diffusion.lora.loader import QwenImageLoraLoaderMixin
@@ -66,6 +69,7 @@ from vllm_omni.diffusion.utils.size_utils import (
 from vllm_omni.diffusion.utils.tf_utils import get_transformer_config_kwargs
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch, split_diffusion_output_by_request
 from vllm_omni.inputs.data import OmniTextPrompt
+from vllm_omni.platforms import current_omni_platform
 from vllm_omni.quantization import resolve_component_quant_config
 from vllm_omni.quantization.component_config import resolve_encoder_quant_config
 
@@ -88,6 +92,28 @@ OUTPUT_RESOLUTION = 1024
 # Re-export the shared metadata value locally so this pipeline keeps a nearby,
 # descriptive constant for validation without becoming the source of truth.
 MAX_QWEN_IMAGE_21_INPUT_IMAGES = QWEN_IMAGE_21_MAX_INPUT_IMAGES
+
+
+@contextmanager
+def _transformer_config(od_config: OmniDiffusionConfig) -> Iterator[OmniDiffusionConfig]:
+    """Default CUDA Ulysses to NCCL while building Qwen attention, preserving the worker's requested backend."""
+    parallel = od_config.parallel_config
+    if (
+        parallel.ulysses_degree > 1
+        and parallel.ulysses_a2a_backend == AUTO
+        and parallel.ulysses_overlap_chunks == 0
+        and current_omni_platform.is_cuda()
+        and is_forward_context_available()
+    ):
+        local = copy.copy(od_config)
+        local.parallel_config = copy.copy(parallel)
+        local.parallel_config.ulysses_a2a_backend = NCCL
+        logger.info("Using NCCL for Qwen-Image-2.1 CUDA Ulysses (auto, overlap disabled)")
+        context = dataclasses.replace(get_forward_context(), omni_diffusion_config=local)
+        with override_forward_context(context):
+            yield local
+    else:
+        yield od_config
 
 
 def _read_vae_scale_factor(od_config: OmniDiffusionConfig) -> int:
@@ -439,11 +465,12 @@ class QwenImage21Pipeline(
             local_files_only=local_files_only,
         ).to(self.device)
         transformer_kwargs = get_transformer_config_kwargs(od_config.tf_model_config, QwenImage21Transformer2DModel)
-        self.transformer = QwenImage21Transformer2DModel(
-            od_config=od_config,
-            quant_config=resolve_component_quant_config(od_config.quantization_config, "transformer"),
-            **transformer_kwargs,
-        )
+        with _transformer_config(od_config) as transformer_config:
+            self.transformer = QwenImage21Transformer2DModel(
+                od_config=transformer_config,
+                quant_config=resolve_component_quant_config(od_config.quantization_config, "transformer"),
+                **transformer_kwargs,
+            )
         self.processor = from_pretrained_with_prefetch(
             Qwen3VLProcessor.from_pretrained,
             model,
