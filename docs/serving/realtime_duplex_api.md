@@ -660,6 +660,40 @@ prefix is kept. Dropped input and earlier replies are no longer directly
 available to the Thinker. The retained time span depends on the input and
 generated speech; these limits are token counts, not a fixed number of seconds.
 
+To keep earlier observations, set
+`extra_body={"sliding_window_mode": "basic", "basic_dual_span": True}`
+when opening a session. At each trim the server can retain up to two runs
+of complete audio/video units (800 tokens total) alongside the recent tail.
+It scores frame changes and audio energy relative to recent observations.
+On the first trim, if a selected run starts at the second input unit and
+the opening unit fits with that run, the planner includes it and uses the
+original span plan's recent boundary. This can displace the other run.
+Subsequent trims align the recent tail to the unit boundary nearest the
+basic cut. A scene change may outrank quiet dialogue. Retained keys are repositioned
+without recomputing the original context, so answers can differ from replay.
+There is no question-time search or recovery of discarded units.
+
+This option targets MiniCPM-o CUDA deployments with unquantized packed KV rows,
+standard RoPE and an explicit FlashAttention or Triton attention backend.
+The session keeps its allocated pages for reuse until release. When the
+scheduler lacks the prefix length, cannot select spans or cannot establish
+exclusive ownership, ordinary basic trimming applies. The option is off by
+default.
+
+Aligning the tail to the basic cut can retain more recent context than the
+original span plan. An earlier tail start can also increase the number of KV
+rows moved per trim. If alignment would exceed the high watermark, the
+planner uses the original span plan.
+
+The planner compares each observation with up to 64 earlier observations.
+It considers runs of up to 400 or 800 tokens, splitting runs at gaps in
+the original stream. Each run scores the sum of its three strongest observations
+divided by three. Missing observations count as zero, so a one- or two-unit
+fragment has less weight. A second run contributes 55% of its score
+and must improve the best single-run score by more than 0.10. The worker
+moves retained runs in chronological order, using temporary storage for
+one layer so that overlapping writes cannot overwrite unread rows.
+
 Pass `extra_body={"sliding_window_mode": "off"}` to retain the full history.
 The `"context"` mode instead retains `context_max_units` (24) recent units
 plus up to `context_previous_max_tokens` (500) tokens of earlier model text.
