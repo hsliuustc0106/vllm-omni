@@ -462,11 +462,79 @@ def print_duplex_response_latency_metrics(metrics: Mapping[str, object]) -> None
     print("=" * 50)
 
 
+def failed_unit_metrics(expected: int) -> dict[str, object]:
+    return {
+        "unit_lags_s": [],
+        "units_expected": expected,
+        "units_completed": 0,
+        "units_on_time": 0,
+        "units_missed": expected,
+        "sessions_failed": 1,
+    }
+
+
+def collect_unit_metrics(
+    collector: EventCollector, *, expected: int, period_ms: int, success: bool
+) -> dict[str, object]:
+    """Pair one full model unit per append with its completion on the same client clock."""
+    if not success:
+        return failed_unit_metrics(expected)
+    lags: dict[int, float] = {}
+    for event, arrived in zip(collector.events, collector.event_received_at_s, strict=True):
+        if event.get("type") != "input_audio_buffer.processed":
+            continue
+        units = event.get("units")
+        if not isinstance(units, list):
+            continue
+        for unit in units:
+            if unit.get("decision") not in {"listen", "speak"}:
+                continue
+            number, remainder = divmod(unit["end_ms"], period_ms)
+            if remainder or not 1 <= number <= expected or number in lags:
+                continue
+            if number <= len(collector.client_appends):
+                lag = arrived - collector.client_appends[number - 1]["sent_at_s"]
+                if lag >= 0:
+                    lags[number] = lag
+    missed = expected - len(lags) + sum(lag > period_ms / 1000 for lag in lags.values())
+    return {
+        "unit_lags_s": list(lags.values()),
+        "units_expected": expected,
+        "units_completed": len(lags),
+        "units_on_time": expected - missed,
+        "units_missed": missed,
+        "sessions_failed": 0,
+    }
+
+
+def _unit_summary(rows: Sequence[Mapping[str, object]]) -> dict[str, object]:
+    import numpy as np
+
+    values = [lag for row in rows if isinstance(lags := row.get("unit_lags_s"), list) for lag in lags]
+    expected = sum(n for row in rows if isinstance(n := row.get("units_expected"), int))
+    missed = sum(n for row in rows if isinstance(n := row.get("units_missed"), int))
+    return {
+        "unit_lag_s": {
+            "count": len(values),
+            **{f"p{p}": float(np.percentile(values, p)) if values else None for p in (50, 90, 99)},
+            "max": max(values, default=None),
+        },
+        "units_expected": expected,
+        "units_completed": len(values),
+        "units_on_time": expected - missed,
+        "units_missed": missed,
+        "sessions_failed": sum(row.get("sessions_failed") == 1 for row in rows),
+        "unit_miss_rate": missed / expected if expected else None,
+    }
+
+
 def duplex_stream_metrics(session_metrics: Sequence[Mapping[str, object]]) -> dict[str, object]:
     """Summarize finite, non-negative per-session ``stream_*`` values."""
     from vllm_omni.clients.duplex import distribution_summary
 
     result: dict[str, object] = {}
+    if any("units_expected" in row for row in session_metrics):
+        result.update(_unit_summary(session_metrics))
     for session_key, result_key, digits in (
         ("stream_ttft_ms", "duplex_stream_ttft_ms", 3),
         ("stream_ttfp_ms", "duplex_stream_ttfp_ms", 3),

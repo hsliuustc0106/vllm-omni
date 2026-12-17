@@ -3503,6 +3503,10 @@ async def _async_request_duplex_eval(
     except Exception:
         output.error = traceback.format_exc()
         logger.error("Omni-DuplexEval %s request failed: %s", backend, output.error)
+    if not output.success and admission.units_expected and output.duplex_session_metrics is None:
+        from vllm_omni.benchmarks.duplex_session_metrics import failed_unit_metrics
+
+        output.duplex_session_metrics = failed_unit_metrics(admission.units_expected)
     output.duplex_admission_retries = admission.retry_count
     output.duplex_admission_wait_ms = admission.wait_ms
     output.latency = time.perf_counter() - output.start_time
@@ -4753,6 +4757,13 @@ async def benchmark(
         result["omniinteract"] = omniinteract_summary
     if duplex_eval_summary is not None:
         result["omni_duplex_eval"] = duplex_eval_summary
+        if "unit_lag_s" in result:
+            print(f"unit_lag_s.p90: {result['unit_lag_s']['p90']} ({result['units_completed']} measured units)")
+            print(
+                f"unit_miss_rate: {result['unit_miss_rate']} "
+                f"({result['units_on_time']}/{result['units_expected']} on time, "
+                f"{result['sessions_failed']} failed sessions)"
+            )
         if (accuracy := duplex_eval_summary.get("accuracy")) is not None:
             print("\nOmni-DuplexEval accuracy:")
             print(json.dumps(accuracy, indent=2))
